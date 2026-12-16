@@ -69,6 +69,8 @@ type
 
     procedure GatherModuleExportsFromRemoteProcess(M: PRemoteModule);
     procedure ResolveForwards(M: PRemoteModule);
+    function FindRealExport(M: PRemoteModule; const APIName: string): Pointer;
+    function IsForwarderAddress(M: PRemoteModule; Address: Pointer): Boolean;
     procedure TakeModuleSnapshot;
     function GetRemoteModule(const Name: string): PRemoteModule; overload;
     function GetRemoteModule(Base: HMODULE): PRemoteModule; overload;
@@ -679,8 +681,8 @@ var
   DotPos: Integer;
   ForwardModName, ForwardAPIName: string;
   ForwardMod: PRemoteModule;
+  Candidate: PRemoteModule;
   APISetResolved: HMODULE;
-  Exprt: TPair<Pointer, string>;
   ProcAddr, FwdValue: Pointer;
 begin
   for Fwd in M.Forwards do
@@ -701,33 +703,75 @@ begin
     else
       ForwardMod := GetRemoteModule(ForwardModName + '.dll');
 
-    if ForwardMod <> nil then
-    begin
-      ForwardAPIName := Copy(Fwd.Key, DotPos + 1, 50);
-      ProcAddr := nil;
-      for Exprt in ForwardMod.ExportTbl do
-        if Exprt.Value = ForwardAPIName then
-        begin
-          ProcAddr := Exprt.Key;
-          Break;
-        end;
+    ForwardAPIName := Copy(Fwd.Key, DotPos + 1, 50);
+    ProcAddr := nil;
 
-      if ProcAddr <> nil then
-      begin
-        if not FForwards.ContainsKey(ProcAddr) then
-          FForwards.Add(ProcAddr, TList<TForwardOrigin>.Create);
-        FwdValue := Fwd.Value;
-        {$IFDEF CPUX86}
-        if M.Name = 'user32.dll' then
-          FwdValue := ProcAddr; // user32 ExportTbl has the patched (resolved) values
-        {$ENDIF}
-        FForwards[ProcAddr].Add(TForwardOrigin.Create(M, FwdValue));
-      end;
-      //Log(ltInfo, Format('%s @ %p', [ForwardAPIName, ProcAddr]));
-    end
-    //else
-    //  Log(ltFatal, Format('Forward target not loaded: %s', [ForwardModName]));
+    if ForwardMod <> nil then
+      ProcAddr := FindRealExport(ForwardMod, ForwardAPIName);
+
+    // A forwarder may name an API-set contract (api-ms-win-core-*.dll) that
+    // the loader satisfies from a host DLL such as kernelbase.dll.  The
+    // contract itself is not in the remote module list (only the host is),
+    // so the lookup above comes up empty.  Resolve the function through the
+    // host's real export table instead: kernelbase first, then every other
+    // loaded module.  Without this, kernel32 forwards such as
+    // api-ms-win-core-processthreads-l1-1-1.SetProcessMitigationPolicy leave
+    // the kernel32 group short a candidate and the IAT slot is dropped.
+    if (ProcAddr = nil) and (Pos('-ms-win-', ForwardModName) = 4) then
+    begin
+      Candidate := GetRemoteModule('kernelbase.dll');
+      if Candidate <> nil then
+        ProcAddr := FindRealExport(Candidate, ForwardAPIName);
+      if ProcAddr = nil then
+        for Candidate in FAllModules do
+        begin
+          if Candidate = M then
+            Continue;
+          ProcAddr := FindRealExport(Candidate, ForwardAPIName);
+          if ProcAddr <> nil then
+            Break;
+        end;
+    end;
+
+    if ProcAddr <> nil then
+    begin
+      if not FForwards.ContainsKey(ProcAddr) then
+        FForwards.Add(ProcAddr, TList<TForwardOrigin>.Create);
+      FwdValue := Fwd.Value;
+      {$IFDEF CPUX86}
+      if M.Name = 'user32.dll' then
+        FwdValue := ProcAddr; // user32 ExportTbl has the patched (resolved) values
+      {$ENDIF}
+      FForwards[ProcAddr].Add(TForwardOrigin.Create(M, FwdValue));
+    end;
+    //Log(ltInfo, Format('%s @ %p', [ForwardAPIName, ProcAddr]));
   end;
+end;
+
+function TDumper.FindRealExport(M: PRemoteModule; const APIName: string): Pointer;
+var
+  Exprt: TPair<Pointer, string>;
+begin
+  Result := nil;
+  for Exprt in M.ExportTbl do
+    if Exprt.Value = APIName then
+    begin
+      // Forwarded entries point inside the export directory, not at code.
+      // An export whose address is owned by one of the module's forwards
+      // entries is a forwarder string and cannot be used as a slot address.
+      if not IsForwarderAddress(M, Exprt.Key) then
+        Exit(Exprt.Key);
+    end;
+end;
+
+function TDumper.IsForwarderAddress(M: PRemoteModule; Address: Pointer): Boolean;
+var
+  Fwd: TForward;
+begin
+  for Fwd in M.Forwards do
+    if Fwd.Value = Address then
+      Exit(True);
+  Result := False;
 end;
 
 function TDumper.GetRemoteModule(Base: HMODULE): PRemoteModule;
